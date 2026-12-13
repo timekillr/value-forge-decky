@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ButtonItem, DialogButton, DropdownItem, Focusable, PanelSection, PanelSectionRow,
-  SteamSpinner, ToggleField, staticClasses } from '@decky/ui';
+  Router, SteamSpinner, ToggleField, staticClasses } from '@decky/ui';
 import { callable, definePlugin, useQuickAccessVisible } from '@decky/api';
 import { ControllerPad } from './components/ControllerPad';
 import { useRightStickScroll } from './hooks/useRightStickScroll';
@@ -20,19 +20,19 @@ interface GroupWriteReport {
 }
 interface State {
   session: { id: string; pid: number; name: string; entries: Entry[]; groups: Group[] } | null;
-  alive: boolean; storage_warning: string | null; group_write?: GroupWriteReport | null;
+  alive: boolean; write_warning?: string | null; storage_warning: string | null; group_write?: GroupWriteReport | null;
   quick_write?: QuickWriteReport | null;
   scan: { id: string; kind: string; has_scan: boolean; count: number; results: Match[]; operator: string; input: string; busy: boolean; progress?: number };
 }
 type QuickWriteReport = Pick<GroupWriteReport, 'value' | 'total' | 'written' | 'failed' | 'updated_at'>;
-interface Process { id: string; pid: number; name: string; command: string }
+interface Process { suggested?: boolean; id: string; pid: number; name: string; command: string }
 const api = {
   state: callable<[refresh: boolean], State>('get_state'),
-  processes: callable<[], Process[]>('get_processes'),
+  processes: callable<[appId: string], Process[]>('get_processes'),
   attach: callable<[pid: number, identity: string], State>('attach'),
   scan: callable<[operator: string, value: string, kind: string], State>('scan'),
   reset: callable<[], State>('reset_scan'),
-  save: callable<[name: string, addresses: Address[], groupId: string], State>('save_entries'),
+  save: callable<[name: string, addresses: Address[], groupId: string, sessionId: string, scanId: string | null], State>('save_entries'),
   renameGroup: callable<[id: string, name: string], State>('rename_group'),
   removeGroup: callable<[id: string], State>('remove_group'),
   move: callable<[id: string, groupId: string], State>('move_entry'),
@@ -59,7 +59,7 @@ type Tab = 'saved' | 'scan' | 'process';
 let lastTab: Tab = 'saved';
 let processChoice: Process | null = null;
 let processCache: Process[] = [];
-type Form = { mode: 'save'; addresses: Address[] } | { mode: 'edit'; entry: Entry } | { mode: 'group'; group: Group } | { mode: 'group-write'; group: Group }
+type Form = { mode: 'save'; addresses: Address[]; sessionId: string; scanId: string | null } | { mode: 'edit'; entry: Entry } | { mode: 'group'; group: Group } | { mode: 'group-write'; group: Group }
   | { mode: 'quick'; addresses: Address[]; sessionId: string; scanId: string; anchor: string | null } | null;
 
 const styles = `
@@ -139,11 +139,15 @@ function Content() {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; requestVersion.current++; processRequest.current++; }; }, []);
   const apply = useCallback((next: State) => {
     setState(next);
-    setForm(previous => previous?.mode === 'quick' && (previous.sessionId !== next.session?.id || previous.scanId !== next.scan.id) ? null : previous);
+    setForm(previous => (previous?.mode === 'quick' || previous?.mode === 'save') &&
+      (previous.sessionId !== next.session?.id || (previous.scanId !== null && previous.scanId !== next.scan.id)) ? null : previous);
     const resultIdentity = JSON.stringify([next.session?.id, next.scan.id]);
     if (resultSnapshot.current !== resultIdentity) {
-      resultSnapshot.current = resultIdentity; setSelectedMatches([]); setResultTypes({});
-    } else setSelectedMatches(previous => previous.filter(address => next.scan.results.some(row => row.address === address)));
+      setPage(0); resultSnapshot.current = resultIdentity; setSelectedMatches([]); setResultTypes({});
+    } else {
+      setPage(previous => Math.min(previous, Math.max(0, Math.ceil(next.scan.results.length / 10) - 1)));
+      setSelectedMatches(previous => previous.filter(address => next.scan.results.some(row => row.address === address)));
+    }
     // A values-only refresh must not overwrite a search field the user is
     // currently editing, for example when a Steam dropdown closes.
     const snapshot = JSON.stringify([next.session?.id, next.scan.kind, next.scan.has_scan,
@@ -205,7 +209,7 @@ function Content() {
     setBusy(true); setError(''); setNotice('');
     try {
       const next = await operation();
-      if (mounted.current) { apply(next); setNotice(message); }
+      if (mounted.current) { apply(next); setNotice(next.write_warning ? '' : message); }
     } catch (e) {
       if (mounted.current) setError(String(e));
     } finally {
@@ -222,7 +226,9 @@ function Content() {
     setLoadingProcesses(true);
     setError('');
     try {
-      const next = await api.processes();
+      let appId = '';
+      try { appId = String(Router?.MainRunningApp?.appid ?? ''); } catch { /* Steam may still be loading. */ }
+      const next = await api.processes(appId);
       if (!mounted.current || version !== processRequest.current) return;
       processCache = next;
       setProcesses(next);
@@ -245,7 +251,8 @@ function Content() {
     setMoveGroup(entry.group_id); setConfirmRemove(null);
   };
   const save = (addresses: Address[], groupId = '') => {
-    setForm({ mode: 'save', addresses }); setName(''); setDestinationGroup(groupId);
+    if (!state?.session) return;
+    setForm({ mode: 'save', addresses, sessionId: state.session.id, scanId: addresses.length ? state.scan.id : null }); setName(''); setDestinationGroup(groupId);
     setManualAddress(''); setTab('saved');
   };
   const editGroup = (group: Group) => { setForm({ mode: 'group', group }); setName(group.name); setConfirmRemove(null); };
@@ -350,7 +357,7 @@ function Content() {
       <Focusable className="mds-actions">
         <DialogButton disabled={locked || !live || (!destinationGroup && !name.trim()) || (!form.addresses.length && !manualAddress.trim())} onClick={() => void run(async () => {
           const addresses = form.addresses.length ? form.addresses : [{ address: manualAddress.trim(), kind: manualKind }];
-          const next = await api.save(name, addresses, destinationGroup); setForm(null); setSelectedMatches([]); return next;
+          const next = await api.save(name, addresses, destinationGroup, form.sessionId, form.scanId); setForm(null); setSelectedMatches([]); return next;
         }, 'Addresses saved together in their group.')}>Save addresses</DialogButton>
         <DialogButton disabled={locked} onClick={() => setForm(null)}>Cancel</DialogButton>
       </Focusable>
@@ -377,6 +384,7 @@ function Content() {
         <DialogButton key={id} className={tab === id ? 'mds-active' : ''} disabled={locked} onClick={() => { setTab(id); setForm(null); }}>{label}</DialogButton>)}
     </Focusable>
     {error && <div role="alert" className="mds-error">{error}</div>}
+    {state?.write_warning && <div role="alert" className="mds-error">{state.write_warning}</div>}
     {state?.storage_warning && <div role="alert" className="mds-error">{state.storage_warning}</div>}
     {notice && <div role="status" className="mds-notice">{notice}</div>}
     {tab !== 'scan' && scanProgress}
@@ -472,7 +480,7 @@ function Content() {
         <div className="mds-process-choice" data-selected={selectedProcessId === candidate.id}>
           <ButtonItem layout="below" disabled={locked} onClick={event => {
             event?.stopPropagation?.(); connectProcess(candidate);
-          }}>{selectedProcessId === candidate.id ? '✓ ' : ''}{candidate.name} · PID {candidate.pid}</ButtonItem>
+          }}>{selectedProcessId === candidate.id ? '✓ ' : ''}{candidate.suggested ? 'Likely game · ' : ''}{candidate.name} · PID {candidate.pid}</ButtonItem>
         </div>
       </Row>)}
       {selected && <Row><div className="mds-muted">Connected selection: {selected.name} · PID {selected.pid}</div></Row>}

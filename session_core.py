@@ -1,4 +1,6 @@
 """Session-owned saved addresses, independent of Decky and scan results."""
+import copy
+import functools
 import json
 import math
 import os
@@ -77,7 +79,35 @@ class ProcessMemory:
         except (OSError, ValueError, IndexError):
             return False
 
-    def processes(self):
+    @staticmethod
+    def _game_rank(directory, name, command, current_app):
+        # Only extract a numeric app id. Never include the environment in a row.
+        app_id = ''
+        try:
+            with (directory / 'environ').open('rb') as stream:
+                for field in stream.read(131072).split(b'\0'):
+                    key, _, value = field.partition(b'=')
+                    if key in (b'SteamAppId', b'SteamGameId', b'STEAM_COMPAT_APP_ID') and value.isdigit() and value not in (b'0', b'7') and len(value) <= 20:
+                        app_id = value.decode('ascii')
+                        if key == b'SteamAppId':
+                            break
+        except OSError:
+            pass
+        exe = command.split('\0', 1)[0].replace('\\', '/').split('/')[-1].lower()
+        helper = re.search(r'launcher|crash(report|pad)|helper|webview|overlay|easyanticheat|battleye|^wine(server|preloader|64)?$|^services\.exe|^explorer\.exe|^winedevice|^svchost|^steam(\.exe)?$|^rpcss|^conhost|^plugplay|^pressure-vessel|^proton$|^reaper$|^start\.exe', name.lower()) or exe in ('bash','sh','python','python3','wine','wine64','env','proton')
+        windows = name.lower().endswith('.exe') or exe.endswith('.exe')
+        # Steam tags helpers as well. Use resident pages only to break ties
+        # between plausible games and never attach automatically.
+        resident = 0
+        if not helper and (app_id or windows):
+            try:
+                resident = int((directory / 'statm').read_text().split()[1])
+            except (OSError, ValueError, IndexError):
+                pass
+        tier = 0 if helper else (4 if app_id and app_id == current_app else 3 if app_id else 2 if windows else 1)
+        return tier, resident
+
+    def processes(self, current_app=''):
         try:
             uid = pwd.getpwnam(os.environ.get('DECKY_USER', '')).pw_uid
         except KeyError:
@@ -95,14 +125,21 @@ class ProcessMemory:
                 name = (directory / 'comm').read_text().strip()
                 if name in skip or name.startswith(('kworker', 'decky')):
                     continue
-                command = (directory / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace').strip()
+                raw_command = (directory / 'cmdline').read_bytes().decode(errors='replace')
+                command = raw_command.replace('\0', ' ').strip()
                 if not command:
                     continue
+                tier, resident = self._game_rank(directory, name, raw_command, str(current_app))
                 rows.append({'pid': pid, 'name': name, 'command': command[:240],
+                             '_rank': (-tier, -resident, name.lower(), pid),
                              'id': self.identity(pid)})
             except (OSError, ValueError, IndexError):
                 continue
-        return sorted(rows, key=lambda p: ('.exe' not in p['command'].lower(), p['name'].lower(), p['pid']))
+        rows.sort(key=lambda row: row['_rank'])
+        for index, row in enumerate(rows):
+            tier, resident, _, _ = row.pop('_rank')
+            row['suggested'] = index == 0 and (tier <= -3 or (tier == -2 and resident < 0))
+        return rows
 
     def _open(self, session, write=False):
         if not self.alive(session):
@@ -199,6 +236,22 @@ class ProcessMemory:
         finally:
             os.close(fd)
 
+def reversible(operation):
+    """Keep in-memory edits consistent if writing the session file fails."""
+    @functools.wraps(operation)
+    def apply(self, *args, **kwargs):
+        original = self.session
+        snapshot = copy.deepcopy(original)
+        try:
+            return operation(self, *args, **kwargs)
+        except Exception:
+            if original is not None:
+                original.clear()
+                original.update(snapshot)
+            raise
+    return apply
+
+
 class SessionStore:
     def __init__(self, path, memory=None):
         self.path = Path(path)
@@ -206,6 +259,7 @@ class SessionStore:
         self.sessions = {}
         self.active = None
         self.storage_warning = None
+        self.write_warning = None
         self.group_write = None
         self.quick_write = None
         self.migrated_v1 = False
@@ -334,7 +388,7 @@ class SessionStore:
             for entry in session['entries']:
                 entry.update(frozen=False, status='exited', value=None, changed=False)
         return {'session': session, 'alive': alive, 'scan': self.scan,
-                'storage_warning': self.storage_warning, 'group_write': self.group_write,
+                'storage_warning': self.storage_warning, 'write_warning': self.write_warning, 'group_write': self.group_write,
                 'quick_write': self.quick_write}
 
     def group(self, group_id):
@@ -353,8 +407,14 @@ class SessionStore:
     def save_entry(self, name, address, kind, group_id=None):
         self.save_entries(name, [{'address': address, 'kind': kind}], group_id)
 
-    def save_entries(self, name, addresses, group_id=None):
+    @reversible
+    def save_entries(self, name, addresses, group_id=None, session_id=None, scan_id=None):
         self.require_live()
+        if session_id is not None and session_id != self.session['id']:
+            raise ValueError('Game changed. Choose addresses again.')
+        if scan_id is not None and (self.scan['busy'] or not self.scan['has_scan'] or
+                                    scan_id != self.scan['id']):
+            raise ValueError('Search changed. Choose addresses again.')
         if not isinstance(addresses, list) or not 1 <= len(addresses) <= 200:
             raise ValueError('Select between 1 and 200 addresses to save.')
         entries = self.session['entries']
@@ -371,6 +431,10 @@ class SessionStore:
         for candidate in addresses:
             address = hex(parse_address(candidate['address']))
             kind = candidate['kind']
+            if scan_id is not None and not any(
+                    hex(parse_address(row['address'])) == address and
+                    kind in row.get('candidate_kinds', [row['kind']]) for row in self.scan['results']):
+                raise ValueError('Selection is no longer part of this search.')
             if kind not in FORMATS:
                 raise ValueError('Choose a supported value type.')
             if (address, kind) in seen:
@@ -391,17 +455,20 @@ class SessionStore:
                             'updated_at': None})
         self.refresh()
 
+    @reversible
     def rename_group(self, group_id, name):
         group = self.group(group_id)
         group['name'] = self.unique_group_name(name, except_id=group_id)
         self.persist()
 
+    @reversible
     def remove_group(self, group_id):
         group = self.group(group_id)
         self.session['entries'] = [e for e in self.session['entries'] if e['group_id'] != group_id]
         self.session['groups'].remove(group)
         self.persist()
 
+    @reversible
     def move_entry(self, entry_id, group_id):
         entry = self.entry(entry_id)
         self.group(group_id)
@@ -425,14 +492,27 @@ class SessionStore:
                 return entry
         raise ValueError('Saved entry no longer exists.')
 
+    @reversible
     def rename_entry(self, entry_id, name):
         self.entry(entry_id)['name'] = self.validate_name(name)
         self.persist()
 
+    @reversible
     def remove_entry(self, entry_id):
         entry = self.entry(entry_id)
         self.session['entries'].remove(entry)
         self.persist()
+
+    def _finish_write(self, refresh=True):
+        self.write_warning = None
+        try:
+            if refresh:
+                self.refresh(persist=False)
+            self.persist()
+        except (OSError, RuntimeError, ValueError):
+            # Never retry the external operation as part of saving settings.
+            self.write_warning = ('Write finished, but refresh or saving settings failed. '
+                                  'Check the current values and free space before retrying.')
 
     def write_entry(self, entry_id, value):
         self.require_live()
@@ -440,7 +520,7 @@ class SessionStore:
         self.memory.write_entry(self.session, entry, value)
         if entry['frozen']:
             entry['freeze_value'] = unpack_value(entry['kind'], pack_value(entry['kind'], value))
-        self.refresh()
+        self._finish_write()
 
     def write_group(self, group_id, value):
         self.require_live()
@@ -458,7 +538,7 @@ class SessionStore:
         self.group_write = {'group_id': group_id, 'name': group['name'], 'value': str(value),
                             'total': len(entries), 'written': written, 'failed': failed,
                             'updated_at': time.time()}
-        self.refresh()
+        self._finish_write()
 
     def write_results(self, addresses, value, session_id, scan_id):
         self.require_live()
@@ -506,10 +586,12 @@ class SessionStore:
                 entry['frozen'] = False
             elif overlaps & successful:
                 entry['freeze_value'] = entry['value']
-        self.persist()
+        self._finish_write(refresh=False)
 
     def freeze_entry(self, entry_id, enabled):
         entry = self.entry(entry_id)
+        previous = entry.copy()
+        self.write_warning = None
         if enabled:
             self.require_live()
             reading = self.memory.read_entries(self.session, [entry])[0]
@@ -518,7 +600,14 @@ class SessionStore:
             pack_value(entry['kind'], reading['value'])
             entry['freeze_value'] = reading['value']
         entry['frozen'] = bool(enabled)
-        self.persist()
+        try:
+            self.persist()
+        except Exception:
+            if enabled:
+                entry.update(previous)
+                raise
+            # A request to stop always takes effect, including on a full disk.
+            self.write_warning = 'Freeze stopped. Could not save settings. Check free disk space.'
 
     def tick_freezes(self):
         dirty = False

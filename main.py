@@ -77,6 +77,8 @@ class Plugin:
             await self.companion.start()
 
     def _check_remote_session(self):
+        if hasattr(self, "companion"):
+            self.companion.check_command()
         expected = expected_session.get()
         if expected is not None and (not self.store.session or self.store.session['id'] != expected):
             raise ApiError(409, 'The game session changed. Refresh before making another change.')
@@ -110,8 +112,8 @@ class Plugin:
             await asyncio.to_thread(function, *args)
             return self.store.state()
 
-    async def get_processes(self):
-        return await asyncio.to_thread(self.store.memory.processes)
+    async def get_processes(self, current_app=''):
+        return await asyncio.to_thread(self.store.memory.processes, current_app)
 
     async def get_state(self, refresh=True, persist=True):
         async with self.lock:
@@ -125,8 +127,10 @@ class Plugin:
     async def save_entry(self, name, address, kind):
         return await self._call(self.store.save_entry, name, address, kind)
 
-    async def save_entries(self, name, addresses, group_id=None):
-        return await self._call(self.store.save_entries, name, addresses, group_id)
+    async def save_entries(self, name, addresses, group_id=None, session_id=None, scan_id=None):
+        if expected_session.get() is not None and not session_id:
+            raise ApiError(409, 'Update Value Forge Companion to 0.3.3 or refresh your browser to save addresses safely.')
+        return await self._call(self.store.save_entries, name, addresses, group_id, session_id, scan_id)
 
     async def rename_group(self, group_id, name):
         return await self._call(self.store.rename_group, group_id, name)

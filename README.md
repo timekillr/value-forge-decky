@@ -1,4 +1,6 @@
-# Value Forge — 0.8.0
+# Value Forge — 0.8.1
+
+The process list ranks likely games ahead of helpers. Decky also uses the current Steam app ID when available. This is a suggestion only. Check the executable and PID before selecting. Failed freeze requests no longer leave an unintended freeze active. Switching games or searches invalidates old address selections, and stopping the companion cancels queued commands. Refresh the web page or update Value Forge Companion to 0.3.3 before saving new addresses.
 
 A Decky plugin for named groups of memory addresses in a single running game session.
 Built on [Memory Deck](https://github.com/CameronRedmore/memory-deck) by
@@ -266,7 +268,7 @@ Requires SteamOS/Linux x86-64, Decky Loader with its current plugin API,
 and system Python 3.9 or newer. The ZIP already contains the compiled frontend
 and native scanner; you do not need Node, npm, GCC, or Docker to install it.
 
-1. Download **ValueForge-0.6.0.zip** onto the Steam Machine. If you are
+1. Download **ValueForge.zip** onto the Steam Machine. If you are
    reading this on your phone, transfer the ZIP to the machine's Downloads folder.
 2. Open Decky in Gaming Mode and open its settings (gear icon).
 3. Under **General**, enable **Developer Mode**.

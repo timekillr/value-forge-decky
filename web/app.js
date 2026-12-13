@@ -48,6 +48,11 @@
     $('connectionHint').textContent = online ? 'Values refresh while connected.' : wantConnection ? 'Retrying for up to 10 seconds.' : connectionMessage || 'Tap Reconnect when your Steam Machine is ready.';
     locks();
   }
+  function changedTarget(context) {
+    if (!context) return false;
+    return context.sessionId !== sessionId ||
+      (context.scanId != null && context.scanId !== state?.scan.id);
+  }
   function locks() {
     const scanning = Boolean(state?.scan.busy) || scanPending;
     document.querySelectorAll('[data-live]').forEach(button => { button.disabled = !connected || !state?.alive || busy || scanning; });
@@ -57,7 +62,7 @@
     $('scanOperator').disabled = !connected || busy || scanning;
     $('scanValue').disabled = !connected || busy || scanning;
     $('pairButton').disabled = busy;
-    if (modalContext?.saveSelection || modalContext?.quick) $('modalApply').disabled = !connected || busy || scanning || !state?.alive || Boolean(modalContext.quick && (modalContext.sessionId !== sessionId || modalContext.scanId !== state?.scan.id));
+    if (modalContext?.saveSelection || modalContext?.quick) $('modalApply').disabled = !connected || busy || scanning || !state?.alive || changedTarget(modalContext);
   }
   function showTab(name) {
     tab = name;
@@ -91,7 +96,8 @@
     $('sessionStatus').textContent = state.session ? `PID ${state.session.pid} · ${state.alive ? 'Session active' : 'Game has exited'}` : 'Choose a process to start searching.';
     $('groupCount').textContent = state.session?.groups.length || 0;
     renderSaved(); renderResults(); renderScan();
-    if (state.storage_warning) notice(state.storage_warning);
+    if (state.write_warning || state.storage_warning) notice(state.write_warning || state.storage_warning);
+    if (modalContext?.saveSelection && changedTarget(modalContext)) notice('Game or search changed. Close this dialog and choose the addresses again.');
     if (modalContext?.quick && (modalContext.sessionId !== sessionId || modalContext.scanId !== state.scan.id)) notice('Search results or the game session changed. Close this dialog and reopen Quick edit.');
     locks();
   }
@@ -158,17 +164,17 @@
     const filter = $('processFilter').value.toLowerCase();
     const rows = processes.filter(p => `${p.name} ${p.pid} ${p.command}`.toLowerCase().includes(filter));
     $('processCount').textContent = `${rows.length} matching processes`;
-    $('processes').innerHTML = rows.map(p => `<button class="process" data-action="attach" data-id="${escape(p.id)}" data-command><strong>${escape(p.name)}${sessionId === p.id ? ' · connected' : ''}</strong><span class="code">PID ${p.pid} · ${escape(p.command)}</span></button>`).join('') || '<div class="empty">No matching processes. Start your game, then refresh.</div>';
+    $('processes').innerHTML = rows.map(p => `<button class="process" data-action="attach" data-id="${escape(p.id)}" data-command><strong>${p.suggested ? 'Likely game · ' : ''}${escape(p.name)}${sessionId === p.id ? ' · connected' : ''}</strong><span class="code">PID ${p.pid} · ${escape(p.command)}</span></button>`).join('') || '<div class="empty">No matching processes. Start your game, then refresh.</div>';
     locks();
   }
   async function command(method, args, message = '') {
     if (!connected || busy || state?.scan.busy) return null;
     busy = true; notice(''); locks();
-    const expected = sessionId, epoch = generation;
+    const expected = args.session_id ?? sessionId, epoch = generation;
     try {
       const result = await api('command', {method,args,expected_session_id:expected});
       if (epoch !== generation || !wantConnection || !active) return null;
-      update(result); status(true); if (message) notice(message); return result;
+      update(result); status(true); if (result.write_warning || message) notice(result.write_warning || message); return result;
     } catch (error) {
       if (epoch !== generation || !wantConnection || !active) return null;
       notice(error.message + (error.status === 0 ? ' Check the current values before retrying a change.' : ''));
@@ -202,16 +208,20 @@
     }, {quick:true,sessionId:capturedSession,scanId:capturedScan});
   }
   function save(addresses = [], groupId = '') {
+    const target = {saveSelection:true, sessionId, scanId:addresses.length ? state.scan.id : null};
     const groups = state.session.groups;
     const groupFields = `<label>Save to group<select id="saveGroup">${options([['','New group'],...groups.map(g => [g.id,g.name])],groupId)}</select></label><label id="newGroupLabel"${groupId ? ' hidden' : ''}>Group name<input id="groupName" type="text" placeholder="Gold, health, ammo…"></label>`;
     const addressFields = addresses.length ? `<p class="muted">${addresses.length} selected address${addresses.length === 1 ? '' : 'es'}</p>` : `<label>Address (hex)<input id="manualAddress" type="text" autocapitalize="off" spellcheck="false" placeholder="0x1234abcd"></label><label>Value type<select id="manualKind">${typeOptions('int32')}</select></label>`;
     openModal('Save addresses', groupFields + addressFields + applyButton('Save addresses'), async () => {
+      if (changedTarget(target) || !state?.alive) {
+        notice('Game or search changed. Close this dialog and choose the addresses again.'); return;
+      }
       const destination = $('saveGroup').value, name = $('groupName').value.trim();
       if (!destination && !name) { notice('Give the new group a name.'); return; }
       const rows = addresses.length ? addresses : [{address:$('manualAddress').value.trim(),kind:$('manualKind').value}];
-      const result = await command('save_entries',{name,addresses:rows,group_id:destination},'Addresses saved.');
+      const result = await command('save_entries',{name,addresses:rows,group_id:destination,session_id:target.sessionId,scan_id:target.scanId},'Addresses saved.');
       if (result) { selected.clear(); closeModal(); showTab('saved'); renderResults(); }
-    }, {saveSelection:true});
+    }, target);
   }
   function editGroup(id) {
     const group = findGroup(id);

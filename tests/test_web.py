@@ -146,7 +146,7 @@ class WebCompanion(fixtures.Backend):
 
     async def test_web_uses_shared_groups_individual_edits_freeze_and_result_quick_edits(self):
         await self.pair_browser()
-        status, result, _ = await self.command('save_entries', {'name': 'Linked', 'addresses': [
+        status, result, _ = await self.command('save_entries', {'session_id': self.plugin.store.session['id'], 'name': 'Linked', 'addresses': [
             {'address': self.addresses[key], 'kind': 'int32'} for key in ('int32', 'int32_copy')]})
         self.assertEqual(status, 200, result)
         group = result['data']['session']['groups'][0]

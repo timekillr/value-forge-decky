@@ -79,7 +79,21 @@ try {
   assert.equal(d.querySelectorAll('[data-entry]').length,2);
   console.log('PASS remembered pairing connects and loads shared groups.');
 
-  click('[data-tab="scan"]');change(d.querySelector('[data-result-kind="0x9999"]'),'int64');
+  click('[data-tab="scan"]');
+  for (const changeGame of [true,false]) {
+    click('[data-action="saveResult"]');
+    const next = structuredClone(state);
+    if (changeGame) next.session.id='session-b'; else next.scan.id='next-scan';
+    window.ValueForgeUI.update(next);
+    assert.equal($('modalApply').disabled, true);
+    assert.match($('modalMessage').textContent,/changed/);
+    $('modalApply').click();
+    assert.equal(commands().filter(c=>c.args.method==='save_entries').length,0);
+    click('[data-action="closeModal"]');
+    window.ValueForgeUI.update(structuredClone(state));
+  }
+  console.log('PASS a different game or search invalidates the save dialog.');
+  change(d.querySelector('[data-result-kind="0x9999"]'),'int64');
   const quick=d.querySelector('[data-action="quickResult"]'),save=d.querySelector('[data-action="saveResult"]');
   assert.ok(quick.compareDocumentPosition(save) & window.Node.DOCUMENT_POSITION_FOLLOWING);
   click('[data-action="quickResult"]');$('quickValue').value='4294967297';click('#modalApply');
@@ -129,13 +143,15 @@ try {
   assert.equal(state.session.entries[0].group_id,'g2');
   console.log('PASS labels, exact numeric strings, and moves work independently for each address.');
 
-  click('[data-tab="scan"]');change(d.querySelector('[data-result-kind="0x9999"]'),'int64');
+  click('[data-tab="scan"]');
+  change(d.querySelector('[data-result-kind="0x9999"]'),'int64');
   click('[data-action="saveResult"]');$('groupName').value='Result';click('#modalApply');
   await until(()=>assert.equal($('modalBackdrop').hidden,true));
   assert.equal(commands().at(-1).args.args.addresses[0].kind,'int64');
   console.log('PASS ambiguous Auto results retain the selected concrete type when saved.');
 
-  click('[data-tab="scan"]');change($('scanOperator'),'increased_by');$('scanValue').value='25';
+  click('[data-tab="scan"]');
+  change($('scanOperator'),'increased_by');$('scanValue').value='25';
   click('#scanAction');await until(()=>assert.ok(finishScan));
   state.scan.progress=.42;await window.ValueForgeUI.poll();
   assert.equal($('progress').value,42);
@@ -164,6 +180,8 @@ try {
 
   click('[data-tab="saved"]');click('[data-action="manual"]');$('groupName').value='<img src=x onerror=alert(1)>';$('manualAddress').value='0xabcdef';change($('manualKind'),'uint64');click('#modalApply');
   await until(()=>assert.equal($('modalBackdrop').hidden,true));
+  assert.equal(commands().at(-1).args.args.session_id,state.session.id);
+  assert.equal(commands().at(-1).args.args.scan_id,null);
   assert.equal(commands().at(-1).args.args.addresses[0].kind,'uint64');
   assert.equal(d.querySelector('#savedGroups img'),null);
   console.log('PASS manual addresses support every concrete type and group labels are escaped.');
@@ -184,5 +202,5 @@ try {
   await until(()=>assert.equal($('pairForm').hidden,false));
   assert.equal(settings.paired,false);assert.ok(state.session.groups.length>0);
   console.log('PASS forgetting a pairing works while offline and does not delete saved groups.');
-  console.log('13 companion UI scenarios passed.');
+  console.log('14 companion UI scenarios passed.');
 } finally { window.ValueForgeUI.close();dom.window.close(); }

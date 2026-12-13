@@ -78,7 +78,7 @@ class Companion(fixtures.Backend):
         self.assertEqual(status, 401)
 
     async def test_remote_groups_writes_freezing_and_session_guard(self):
-        status, data = await self.command('save_entries', {'name': 'Linked values', 'addresses': [
+        status, data = await self.command('save_entries', {'session_id': self.plugin.store.session['id'], 'name': 'Linked values', 'addresses': [
             {'address': self.addresses['int32'], 'kind': 'int32'},
             {'address': self.addresses['int32_copy'], 'kind': 'int32'}]})
         self.assertEqual(status, 200, data)
